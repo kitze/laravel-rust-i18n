@@ -1,0 +1,875 @@
+use std::collections::BTreeMap;
+
+use laravel::cookie::{Cookie, SameSite};
+use laravel::head::Head;
+use laravel::http::{Method, Request, Response, StatusCode};
+use laravel::time::ToSpan;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::bots::is_bot_with_extra;
+use crate::config::I18nConfig;
+use crate::defaults::{
+    DEFAULT_COOKIE_MAX_AGE_SECS, DEFAULT_COOKIE_NAME, DEFAULT_COUNTRY_HEADER, DEFAULT_GIFS_LOCALES,
+    DEFAULT_LOCALE, LOCALE_VARY_HEADER, default_country_locale_map, default_language_aliases,
+    is_rtl_locale, native_locale_name, normalize_locale_code,
+};
+use crate::error::I18nError;
+
+/// One parsed entry from an HTTP `Accept-Language` header.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AcceptLanguageTag {
+    /// Normalized full BCP 47 tag (e.g. `"zh-Hant"`, `"pt-BR"`, `"no-NO"`).
+    pub tag: String,
+    /// Lowercase primary language subtag (e.g. `"zh"`, `"pt"`, `"no"`).
+    pub primary: String,
+    /// Quality weight in `(0.0, 1.0]`.
+    pub quality: f32,
+}
+
+/// Parses an HTTP `Accept-Language` header into entries sorted by descending `q=` weight,
+/// preserving header order on ties and discarding zero/invalid weights.
+#[must_use]
+pub fn parse_accept_language(header: &str) -> Vec<AcceptLanguageTag> {
+    let mut indexed: Vec<(usize, AcceptLanguageTag)> = header
+        .split(',')
+        .enumerate()
+        .filter_map(|(idx, part)| {
+            let mut segments = part.trim().split(';');
+            let raw_tag = segments.next()?.trim();
+            if raw_tag.is_empty() || raw_tag == "*" {
+                return None;
+            }
+            let normalized = normalize_locale_code(raw_tag);
+            if normalized.is_empty()
+                || !normalized
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return None;
+            }
+
+            let mut quality = 1.0f32;
+            for param in segments {
+                let param = param.trim();
+                if let Some((k, v)) = param.split_once('=')
+                    && k.trim().eq_ignore_ascii_case("q")
+                {
+                    let Ok(parsed) = v.trim().parse::<f32>() else {
+                        return None;
+                    };
+                    if !parsed.is_finite() || parsed <= 0.0 || parsed > 1.0 {
+                        return None;
+                    }
+                    quality = parsed;
+                }
+            }
+
+            let primary = normalized
+                .split('-')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if primary.is_empty() {
+                return None;
+            }
+
+            Some((
+                idx,
+                AcceptLanguageTag {
+                    tag: normalized,
+                    primary,
+                    quality,
+                },
+            ))
+        })
+        .collect();
+
+    indexed.sort_by(|(idx_a, a), (idx_b, b)| {
+        b.quality
+            .total_cmp(&a.quality)
+            .then_with(|| idx_a.cmp(idx_b))
+    });
+
+    indexed.into_iter().map(|(_, tag)| tag).collect()
+}
+
+/// Result of splitting a URL pathname into its locale prefix and canonical unprefixed path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalePath {
+    pub locale: String,
+    pub path: String,
+}
+
+/// One `<link rel="alternate" hreflang="..." href="...">` entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HreflangLink {
+    pub hreflang: String,
+    pub href: String,
+}
+
+/// Locale descriptor serialized inside Inertia shared props.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocaleInfo {
+    pub code: String,
+    pub native_name: String,
+    pub is_default: bool,
+    pub rtl: bool,
+}
+
+/// Ready-to-share Inertia props payload describing active locale, switcher options, and optional
+/// translated message dictionary.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocaleProps {
+    pub locale: String,
+    pub default_locale: String,
+    pub dir: String,
+    pub cookie_name: String,
+    pub cookie_max_age_secs: i64,
+    pub supported_locales: Vec<LocaleInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub messages: Option<Value>,
+}
+
+/// Outcome of evaluating whether an incoming HTTP request should be SEO-safely redirected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RedirectDecision {
+    /// Stay on the requested URL (bot, non-GET/HEAD, cookie override, non-localizable path, or
+    /// default locale matched).
+    None,
+    /// Emit a `302 Found` redirect with `Vary: Accept-Language, CF-IPCountry, Cookie`.
+    Redirect {
+        locale: String,
+        location: String,
+        status: StatusCode,
+        vary: &'static str,
+    },
+}
+
+impl RedirectDecision {
+    /// Returns `true` when the decision is a redirect.
+    #[must_use]
+    pub fn is_redirect(&self) -> bool {
+        matches!(self, Self::Redirect { .. })
+    }
+
+    /// Returns the target `Location` header value if redirecting.
+    #[must_use]
+    pub fn location(&self) -> Option<&str> {
+        match self {
+            Self::None => None,
+            Self::Redirect { location, .. } => Some(location),
+        }
+    }
+
+    /// Converts a redirect decision into a `302 Found` [`laravel::http::Response`] with
+    /// `Location` and `Vary: Accept-Language, CF-IPCountry, Cookie`.
+    #[must_use]
+    pub fn into_response(self) -> Option<Response> {
+        match self {
+            Self::None => None,
+            Self::Redirect {
+                location,
+                status,
+                vary,
+                ..
+            } => Some(
+                Response::new(())
+                    .with_status(status)
+                    .with_header("location", location)
+                    .with_header("vary", vary),
+            ),
+        }
+    }
+}
+
+/// SEO-safe locale negotiation, bot-aware redirect decision, `hreflang` head builder, and Inertia
+/// locale props engine.
+#[derive(Debug, Clone)]
+pub struct LocaleNegotiator {
+    redirect_enabled: bool,
+    default_locale: String,
+    supported_locales: Vec<String>,
+    localizable_paths: Vec<String>,
+    cookie_name: String,
+    cookie_max_age_secs: i64,
+    cookie_http_only: bool,
+    cookie_secure: bool,
+    country_header: String,
+    country_map: BTreeMap<String, String>,
+    language_aliases: BTreeMap<String, Vec<String>>,
+    extra_bot_tokens: Vec<String>,
+    custom_names: BTreeMap<String, String>,
+}
+
+impl LocaleNegotiator {
+    /// Creates a negotiator with an explicit `default_locale` and `supported_locales` list,
+    /// shipping the default country-to-locale map and macrolanguage/region aliases.
+    pub fn new(
+        default_locale: impl Into<String>,
+        supported_locales: &[&str],
+    ) -> Result<Self, I18nError> {
+        let default_norm = normalize_locale_code(&default_locale.into());
+        if default_norm.is_empty() {
+            return Err(I18nError::InvalidConfig(
+                "default_locale must not be empty".to_owned(),
+            ));
+        }
+
+        let mut list = Vec::new();
+        for raw in supported_locales {
+            let norm = normalize_locale_code(raw);
+            if !norm.is_empty()
+                && !list
+                    .iter()
+                    .any(|existing: &String| existing.eq_ignore_ascii_case(&norm))
+            {
+                list.push(norm);
+            }
+        }
+        if !list.iter().any(|l| l.eq_ignore_ascii_case(&default_norm)) {
+            list.insert(0, default_norm.clone());
+        }
+
+        Ok(Self {
+            redirect_enabled: true,
+            default_locale: default_norm,
+            supported_locales: list,
+            localizable_paths: vec!["/".to_owned()],
+            cookie_name: DEFAULT_COOKIE_NAME.to_owned(),
+            cookie_max_age_secs: DEFAULT_COOKIE_MAX_AGE_SECS,
+            cookie_http_only: false,
+            cookie_secure: false,
+            country_header: DEFAULT_COUNTRY_HEADER.to_owned(),
+            country_map: default_country_locale_map(),
+            language_aliases: default_language_aliases(),
+            extra_bot_tokens: Vec::new(),
+            custom_names: BTreeMap::new(),
+        })
+    }
+
+    /// Creates a negotiator preloaded with the 40-locale `gifs` catalog and country map.
+    #[must_use]
+    pub fn gifs_default() -> Self {
+        Self::new(DEFAULT_LOCALE, DEFAULT_GIFS_LOCALES).expect("default gifs locales are valid")
+    }
+
+    /// Builds a negotiator from an [`I18nConfig`] section.
+    #[must_use]
+    pub fn from_config(config: &I18nConfig) -> Self {
+        let default_locale = config.normalized_default_locale();
+        let supported = config.parsed_supported_locales();
+        Self {
+            redirect_enabled: config.redirect_enabled,
+            default_locale,
+            supported_locales: supported,
+            localizable_paths: config.parsed_localizable_paths(),
+            cookie_name: config.normalized_cookie_name().to_owned(),
+            cookie_max_age_secs: config.clamped_max_age_secs(),
+            cookie_http_only: config.cookie_http_only,
+            cookie_secure: config.cookie_secure,
+            country_header: config.normalized_country_header().to_owned(),
+            country_map: default_country_locale_map(),
+            language_aliases: default_language_aliases(),
+            extra_bot_tokens: Vec::new(),
+            custom_names: BTreeMap::new(),
+        }
+    }
+
+    /// Enables or disables automatic redirect decisions.
+    #[must_use]
+    pub fn redirect_enabled(mut self, enabled: bool) -> Self {
+        self.redirect_enabled = enabled;
+        self
+    }
+
+    /// Configures which canonical unprefixed paths have localized equivalents.
+    ///
+    /// Supports exact paths (`"/"`, `"/tools"`) and trailing wildcard prefixes (`"/tools/*"`, `"/*"`).
+    #[must_use]
+    pub fn with_localizable_paths(mut self, paths: &[&str]) -> Self {
+        self.localizable_paths = paths
+            .iter()
+            .map(|p| p.trim().to_owned())
+            .filter(|p| !p.is_empty())
+            .collect();
+        self
+    }
+
+    /// Overrides the locale cookie name, max-age, `HttpOnly`, and `Secure` attributes.
+    #[must_use]
+    pub fn with_cookie_options(
+        mut self,
+        name: impl Into<String>,
+        max_age_secs: i64,
+        http_only: bool,
+        secure: bool,
+    ) -> Self {
+        let trimmed = name.into();
+        if !trimmed.trim().is_empty() {
+            self.cookie_name = trimmed.trim().to_owned();
+        }
+        self.cookie_max_age_secs = max_age_secs.clamp(60, 10 * 365 * 86_400);
+        self.cookie_http_only = http_only;
+        self.cookie_secure = secure;
+        self
+    }
+
+    /// Overrides the header name used for geo-IP country lookup (default `"cf-ipcountry"`).
+    #[must_use]
+    pub fn with_country_header(mut self, header: impl Into<String>) -> Self {
+        let h = header.into();
+        if !h.trim().is_empty() {
+            self.country_header = h.trim().to_owned();
+        }
+        self
+    }
+
+    /// Replaces the entire ISO-3166 alpha-2 country-to-locale fallback map.
+    #[must_use]
+    pub fn with_country_map(mut self, map: BTreeMap<String, String>) -> Self {
+        self.country_map = map
+            .into_iter()
+            .map(|(k, v)| (k.trim().to_ascii_uppercase(), normalize_locale_code(&v)))
+            .collect();
+        self
+    }
+
+    /// Inserts or overrides a single country-to-locale fallback mapping (e.g. `("CH", "de")`).
+    #[must_use]
+    pub fn with_country_mapping(
+        mut self,
+        country_iso2: impl Into<String>,
+        locale: impl Into<String>,
+    ) -> Self {
+        self.country_map.insert(
+            country_iso2.into().trim().to_ascii_uppercase(),
+            normalize_locale_code(&locale.into()),
+        );
+        self
+    }
+
+    /// Adds or overrides a language/region alias mapping (e.g. `"zh-tw"` → `&["zh-Hant", "zh"]`).
+    #[must_use]
+    pub fn with_language_alias(mut self, from_tag: impl Into<String>, targets: &[&str]) -> Self {
+        let key = normalize_locale_code(&from_tag.into()).to_ascii_lowercase();
+        let vals = targets.iter().map(|t| normalize_locale_code(t)).collect();
+        self.language_aliases.insert(key, vals);
+        self
+    }
+
+    /// Registers additional case-insensitive User-Agent tokens treated as crawlers/bots.
+    #[must_use]
+    pub fn with_extra_bot_tokens(mut self, tokens: &[&str]) -> Self {
+        self.extra_bot_tokens = tokens.iter().map(|t| (*t).to_owned()).collect();
+        self
+    }
+
+    /// Registers a custom native display name for a locale code.
+    #[must_use]
+    pub fn with_native_name(
+        mut self,
+        locale: impl Into<String>,
+        native_name: impl Into<String>,
+    ) -> Self {
+        self.custom_names
+            .insert(normalize_locale_code(&locale.into()), native_name.into());
+        self
+    }
+
+    /// Returns the canonical default locale (e.g. `"en"`).
+    #[must_use]
+    pub fn default_locale(&self) -> &str {
+        &self.default_locale
+    }
+
+    /// Returns all supported locale codes (including the default locale).
+    #[must_use]
+    pub fn supported_locales(&self) -> &[String] {
+        &self.supported_locales
+    }
+
+    /// Returns non-default (prefixed) locale codes.
+    #[must_use]
+    pub fn localized_locales(&self) -> Vec<&str> {
+        self.supported_locales
+            .iter()
+            .map(String::as_str)
+            .filter(|loc| !loc.eq_ignore_ascii_case(&self.default_locale))
+            .collect()
+    }
+
+    /// Returns the configured preference cookie name (default `"site_locale"`).
+    #[must_use]
+    pub fn cookie_name(&self) -> &str {
+        &self.cookie_name
+    }
+
+    /// Returns `true` if `locale` matches any supported locale (case-insensitive BCP 47).
+    #[must_use]
+    pub fn is_supported(&self, locale: &str) -> bool {
+        self.canonical_locale(locale).is_some()
+    }
+
+    /// Returns the canonical supported locale string matching `raw`, if supported.
+    #[must_use]
+    pub fn canonical_locale(&self, raw: &str) -> Option<&str> {
+        let norm = normalize_locale_code(raw);
+        if norm.is_empty() {
+            return None;
+        }
+        self.supported_locales
+            .iter()
+            .find(|loc| loc.eq_ignore_ascii_case(&norm))
+            .map(String::as_str)
+    }
+
+    /// Returns `true` if `raw` is a supported non-default locale.
+    #[must_use]
+    pub fn is_localized_locale(&self, raw: &str) -> bool {
+        self.canonical_locale(raw)
+            .is_some_and(|loc| !loc.eq_ignore_ascii_case(&self.default_locale))
+    }
+
+    /// Returns `true` when `user_agent` identifies a search-engine, social, AI, or CLI crawler.
+    #[must_use]
+    pub fn is_bot(&self, user_agent: Option<&str>) -> bool {
+        is_bot_with_extra(user_agent, &self.extra_bot_tokens)
+    }
+
+    /// Returns `true` when `request`'s `User-Agent` header identifies a crawler/bot.
+    #[must_use]
+    pub fn is_bot_request(&self, request: &Request) -> bool {
+        self.is_bot(request.header("user-agent"))
+    }
+
+    /// Matches the highest-weighted supported locale from an `Accept-Language` header, applying
+    /// exact normalized matches, region/script & macrolanguage aliases (`no`/`nn`→`nb`, `fil`→`tl`,
+    /// `zh-HK`/`zh-TW`→`zh-Hant`/`zh`, `pt-BR`/`pt-PT`→`pt`), and primary subtag fallbacks.
+    #[must_use]
+    pub fn match_accept_language(&self, header: Option<&str>) -> Option<&str> {
+        let header = header?;
+        for entry in parse_accept_language(header) {
+            if let Some(matched) = self.resolve_tag(&entry.tag, &entry.primary) {
+                return Some(matched);
+            }
+        }
+        None
+    }
+
+    fn resolve_tag(&self, normalized_tag: &str, primary: &str) -> Option<&str> {
+        // 1. Exact BCP 47 match (e.g. `zh-Hant`, `pt-BR`, `en`, `nb`).
+        if let Some(exact) = self.canonical_locale(normalized_tag) {
+            return Some(exact);
+        }
+
+        // 2. Full-tag alias (e.g. `zh-hk` → `zh-Hant` or `zh`, `pt-br` → `pt-BR` or `pt`).
+        let full_lower = normalized_tag.to_ascii_lowercase();
+        if let Some(targets) = self.language_aliases.get(&full_lower) {
+            for target in targets {
+                if let Some(matched) = self.canonical_locale(target) {
+                    return Some(matched);
+                }
+            }
+        }
+
+        // 3. Language+script prefix if a 3-part tag like `zh-Hant-TW` was passed.
+        let parts: Vec<&str> = normalized_tag.split('-').collect();
+        if parts.len() >= 2 {
+            let two_part = format!("{}-{}", parts[0], parts[1]);
+            if let Some(matched) = self.canonical_locale(&two_part) {
+                return Some(matched);
+            }
+            if let Some(targets) = self.language_aliases.get(&two_part.to_ascii_lowercase()) {
+                for target in targets {
+                    if let Some(matched) = self.canonical_locale(target) {
+                        return Some(matched);
+                    }
+                }
+            }
+        }
+
+        // 4. Primary language subtag direct match (`fr-CA` → `fr`, `de-AT` → `de`).
+        if let Some(matched) = self.canonical_locale(primary) {
+            return Some(matched);
+        }
+
+        // 5. Primary language subtag alias (`no-NO` → `no` → `nb`, `nn-NO` → `nb`, `fil-PH` → `tl`).
+        if let Some(targets) = self.language_aliases.get(primary) {
+            for target in targets {
+                if let Some(matched) = self.canonical_locale(target) {
+                    return Some(matched);
+                }
+            }
+        }
+
+        None
+    }
+
+    /// Maps an ISO 3166-1 alpha-2 country code (e.g. from `CF-IPCountry`) to a supported locale,
+    /// ignoring unknown/Tor sentinel codes (`XX`, `T1`).
+    #[must_use]
+    pub fn match_country(&self, country: Option<&str>) -> Option<&str> {
+        let code = country?.trim().to_ascii_uppercase();
+        if code.len() != 2
+            || !code.bytes().all(|b| b.is_ascii_alphabetic())
+            || matches!(code.as_str(), "XX" | "T1")
+        {
+            return None;
+        }
+        let target = self.country_map.get(&code)?;
+        self.canonical_locale(target)
+    }
+
+    /// Detects the best supported locale from request headers (`Accept-Language` wins; an explicit
+    /// default-locale match stays on default instead of falling back to `CF-IPCountry`).
+    #[must_use]
+    pub fn detect_locale_from_headers(
+        &self,
+        accept_language: Option<&str>,
+        country: Option<&str>,
+    ) -> Option<&str> {
+        self.match_accept_language(accept_language)
+            .or_else(|| self.match_country(country))
+    }
+
+    /// Detects the best supported locale from an incoming [`Request`]'s `Accept-Language` and
+    /// configured country header (`CF-IPCountry`).
+    #[must_use]
+    pub fn detect_locale(&self, request: &Request) -> Option<&str> {
+        self.detect_locale_from_headers(
+            request.header("accept-language"),
+            request.header(&self.country_header),
+        )
+    }
+
+    /// Reads and validates the visitor's explicit locale override from the `site_locale` cookie.
+    #[must_use]
+    pub fn cookie_locale(&self, request: &Request) -> Option<&str> {
+        let raw = request.cookie(&self.cookie_name)?;
+        self.canonical_locale(&raw)
+    }
+
+    /// Resolves the effective active locale for `request`:
+    /// 1. Explicit non-default locale prefix in the URL path (`/de/tools` → `"de"`).
+    /// 2. Explicit `site_locale` cookie override.
+    /// 3. Crawlers/bots stay on `default_locale`.
+    /// 4. Header negotiation (`Accept-Language` → `CF-IPCountry`).
+    /// 5. Fallback to `default_locale`.
+    #[must_use]
+    pub fn resolve_request_locale(&self, request: &Request) -> &str {
+        let split = self.split_locale_path(request.path());
+        if !split.locale.eq_ignore_ascii_case(&self.default_locale)
+            && let Some(canonical) = self.canonical_locale(&split.locale)
+        {
+            return canonical;
+        }
+        if let Some(chosen) = self.cookie_locale(request) {
+            return chosen;
+        }
+        if self.is_bot_request(request) {
+            return &self.default_locale;
+        }
+        self.detect_locale(request).unwrap_or(&self.default_locale)
+    }
+
+    /// Returns `true` if `pathname` is a canonical unprefixed path with a localized twin.
+    #[must_use]
+    pub fn has_localized_equivalent(&self, pathname: &str) -> bool {
+        let normalized = normalize_pathname(pathname);
+        self.localizable_paths.iter().any(|pattern| {
+            let pat = pattern.trim();
+            if pat == "*" || pat == "/*" {
+                return true;
+            }
+            if let Some(prefix) = pat.strip_suffix("/*") {
+                let norm_prefix = normalize_pathname(prefix);
+                normalized == norm_prefix || normalized.starts_with(&format!("{norm_prefix}/"))
+            } else {
+                normalized == normalize_pathname(pat)
+            }
+        })
+    }
+
+    /// Formats the canonical URL path for `locale` and unprefixed `path`.
+    ///
+    /// Default locale stays unprefixed (`"/"`, `"/tools/compress"`). Non-default locales prefix
+    /// cleanly without trailing slashes (`"/de"`, `"/de/tools/compress"`).
+    #[must_use]
+    pub fn localized_path(&self, locale: &str, path: &str) -> String {
+        let canonical = self
+            .canonical_locale(locale)
+            .unwrap_or(&self.default_locale);
+        let norm_path = normalize_pathname(path);
+        if canonical.eq_ignore_ascii_case(&self.default_locale) {
+            norm_path
+        } else if norm_path == "/" {
+            format!("/{canonical}")
+        } else {
+            format!("/{canonical}{norm_path}")
+        }
+    }
+
+    /// Splits a pathname such as `"/de/tools"` into `{ locale: "de", path: "/tools" }`, or
+    /// `"/ja"` into `{ locale: "ja", path: "/" }`, or `"/app"` into `{ locale: "en", path: "/app" }`.
+    #[must_use]
+    pub fn split_locale_path(&self, pathname: &str) -> LocalePath {
+        let norm = normalize_pathname(pathname);
+        let trimmed = norm.trim_start_matches('/');
+        if trimmed.is_empty() {
+            return LocalePath {
+                locale: self.default_locale.clone(),
+                path: "/".to_owned(),
+            };
+        }
+        let mut segments = trimmed.splitn(2, '/');
+        let first = segments.next().unwrap_or("");
+        let rest = segments.next().unwrap_or("");
+
+        if let Some(canonical) = self.canonical_locale(first)
+            && !canonical.eq_ignore_ascii_case(&self.default_locale)
+        {
+            let inner = if rest.is_empty() {
+                "/".to_owned()
+            } else {
+                format!("/{rest}")
+            };
+            return LocalePath {
+                locale: canonical.to_owned(),
+                path: inner,
+            };
+        }
+
+        LocalePath {
+            locale: self.default_locale.clone(),
+            path: norm,
+        }
+    }
+
+    /// Computes where a language switcher navigating to `target_locale` should land, preserving
+    /// any query string and staying on the same path if the route has no localized twin.
+    pub fn switch_target(
+        &self,
+        pathname: &str,
+        query: Option<&str>,
+        target_locale: &str,
+    ) -> Result<String, I18nError> {
+        let canonical = self
+            .canonical_locale(target_locale)
+            .ok_or_else(|| I18nError::UnsupportedLocale(target_locale.to_owned()))?;
+        let split = self.split_locale_path(pathname);
+        let destination = if self.has_localized_equivalent(&split.path) {
+            self.localized_path(canonical, &split.path)
+        } else {
+            normalize_pathname(pathname)
+        };
+        Ok(append_query(destination, query))
+    }
+
+    /// Evaluates whether an incoming request should receive an SEO-safe `302` locale redirect.
+    ///
+    /// Rules (mirroring `gifs` production `locale-redirect.ts`):
+    /// - Only `GET` and `HEAD` requests.
+    /// - Only unprefixed paths matching `localizable_paths`.
+    /// - Never search-engine, social, AI, or CLI crawlers (`is_bot`).
+    /// - Never visitors with a valid `site_locale` cookie.
+    /// - Never when detected locale is absent or equals `default_locale`.
+    /// - Always attaches `Vary: Accept-Language, CF-IPCountry, Cookie`.
+    #[must_use]
+    pub fn redirect_decision(&self, request: &Request) -> RedirectDecision {
+        if !self.redirect_enabled {
+            return RedirectDecision::None;
+        }
+        if !matches!(*request.method(), Method::GET | Method::HEAD) {
+            return RedirectDecision::None;
+        }
+        let pathname = request.path();
+        if !self.has_localized_equivalent(pathname) {
+            return RedirectDecision::None;
+        }
+        if self.is_bot_request(request) {
+            return RedirectDecision::None;
+        }
+        if self.cookie_locale(request).is_some() {
+            return RedirectDecision::None;
+        }
+        let Some(detected) = self.detect_locale(request) else {
+            return RedirectDecision::None;
+        };
+        if detected.eq_ignore_ascii_case(&self.default_locale) {
+            return RedirectDecision::None;
+        }
+
+        let target_path = self.localized_path(detected, pathname);
+        let location = append_query(target_path, request.uri().query());
+        RedirectDecision::Redirect {
+            locale: detected.to_owned(),
+            location,
+            status: StatusCode::FOUND,
+            vary: LOCALE_VARY_HEADER,
+        }
+    }
+
+    /// Builds the client-readable `site_locale` preference cookie (`HttpOnly=false` by default,
+    /// `SameSite=Lax`, configurable max-age).
+    pub fn build_locale_cookie(&self, locale: &str) -> Result<Cookie, I18nError> {
+        let canonical = self
+            .canonical_locale(locale)
+            .ok_or_else(|| I18nError::UnsupportedLocale(locale.to_owned()))?;
+        let secure = self.cookie_secure
+            || (laravel::context::Context::current().is_some()
+                && laravel::config().app.url.starts_with("https://"));
+
+        Ok(Cookie::new(self.cookie_name.clone(), canonical.to_owned())
+            .path("/")
+            .max_age(self.cookie_max_age_secs.seconds())
+            .same_site(SameSite::Lax)
+            .http_only(self.cookie_http_only)
+            .secure(secure))
+    }
+
+    /// Builds a removal cookie to clear the visitor's explicit `site_locale` choice.
+    pub fn removal_cookie(&self) -> Cookie {
+        Cookie::new(self.cookie_name.clone(), "").path("/")
+    }
+
+    /// Builds `hreflang` alternate links (`x-default` + every supported locale) for `canonical_path`.
+    ///
+    /// Pass `base_url = Some("https://example.com")` to emit absolute URLs (recommended for SEO
+    /// `<link rel="alternate" hreflang="...">`), or `None` for root-relative paths.
+    #[must_use]
+    pub fn hreflang_links(
+        &self,
+        canonical_path: &str,
+        base_url: Option<&str>,
+    ) -> Vec<HreflangLink> {
+        let origin = base_url.map(|u| u.trim().trim_end_matches('/'));
+        let default_path = self.localized_path(&self.default_locale, canonical_path);
+        let mut links = Vec::with_capacity(self.supported_locales.len() + 1);
+
+        for locale in &self.supported_locales {
+            let loc_path = self.localized_path(locale, canonical_path);
+            let href = match origin {
+                Some(base) if !base.is_empty() => format!("{base}{loc_path}"),
+                _ => loc_path,
+            };
+            links.push(HreflangLink {
+                hreflang: locale.clone(),
+                href,
+            });
+        }
+
+        let x_default_href = match origin {
+            Some(base) if !base.is_empty() => format!("{base}{default_path}"),
+            _ => default_path,
+        };
+        links.push(HreflangLink {
+            hreflang: "x-default".to_owned(),
+            href: x_default_href,
+        });
+        links
+    }
+
+    /// Attaches all `hreflang` alternate links (plus `x-default`) onto a [`laravel::head::Head`].
+    pub fn apply_hreflang_head(
+        &self,
+        mut head: Head,
+        canonical_path: &str,
+        base_url: Option<&str>,
+    ) -> Head {
+        for link in self.hreflang_links(canonical_path, base_url) {
+            head = head.alternate(link.hreflang, link.href);
+        }
+        head
+    }
+
+    /// Builds a [`LocaleProps`] payload ready to share through `HandleInertiaRequests`.
+    #[must_use]
+    pub fn inertia_props(&self, active_locale: &str, messages: Option<Value>) -> LocaleProps {
+        let resolved = self
+            .canonical_locale(active_locale)
+            .unwrap_or(&self.default_locale)
+            .to_owned();
+        let supported_locales = self
+            .supported_locales
+            .iter()
+            .map(|code| {
+                let native = self
+                    .custom_names
+                    .get(code)
+                    .cloned()
+                    .or_else(|| native_locale_name(code).map(ToOwned::to_owned))
+                    .unwrap_or_else(|| code.clone());
+                LocaleInfo {
+                    code: code.clone(),
+                    native_name: native,
+                    is_default: code.eq_ignore_ascii_case(&self.default_locale),
+                    rtl: is_rtl_locale(code),
+                }
+            })
+            .collect();
+
+        LocaleProps {
+            dir: if is_rtl_locale(&resolved) {
+                "rtl".to_owned()
+            } else {
+                "ltr".to_owned()
+            },
+            locale: resolved,
+            default_locale: self.default_locale.clone(),
+            cookie_name: self.cookie_name.clone(),
+            cookie_max_age_secs: self.cookie_max_age_secs,
+            supported_locales,
+            messages,
+        }
+    }
+
+    /// Expands `canonical_paths` across every non-default locale (useful for sitemap generation).
+    #[must_use]
+    pub fn all_localized_paths(&self, canonical_paths: &[&str]) -> Vec<String> {
+        let localized = self.localized_locales();
+        let mut out = Vec::with_capacity(localized.len() * canonical_paths.len());
+        for locale in localized {
+            for path in canonical_paths {
+                out.push(self.localized_path(locale, path));
+            }
+        }
+        out
+    }
+}
+
+fn normalize_pathname(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "/" {
+        return "/".to_owned();
+    }
+    let with_leading = if trimmed.starts_with('/') {
+        trimmed.to_owned()
+    } else {
+        format!("/{trimmed}")
+    };
+    let stripped = with_leading.trim_end_matches('/');
+    if stripped.is_empty() {
+        "/".to_owned()
+    } else {
+        stripped.to_owned()
+    }
+}
+
+fn append_query(path: String, query: Option<&str>) -> String {
+    match query.map(str::trim).filter(|q| !q.is_empty()) {
+        Some(q) => {
+            let clean = q.strip_prefix('?').unwrap_or(q);
+            if clean.is_empty() {
+                path
+            } else {
+                format!("{path}?{clean}")
+            }
+        }
+        None => path,
+    }
+}

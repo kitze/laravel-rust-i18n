@@ -1,0 +1,24 @@
+[package]
+name = "laravel-rust-i18n"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+authors = ["Kitze <kitze@kitze.io>"]
+repository = "https://github.com/kitze/laravel-rust-i18n"
+readme = "README.md"
+description = "SEO-safe locale negotiation, bot-aware 302 geo/Accept-Language redirects, hreflang head helpers, Inertia locale props, and JSON message catalogs for Laravel for Rust."
+keywords = ["laravel", "i18n", "locale", "hreflang", "seo"]
+categories = ["internationalization", "web-programming"]
+
+[dependencies]
+laravel-rust = { version = "0.2.0", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+url = "2.5"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "macros"] }
