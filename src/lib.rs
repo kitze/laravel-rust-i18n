@@ -27,7 +27,7 @@ pub use crate::defaults::{
     is_rtl_locale, native_locale_name, normalize_locale_code,
 };
 pub use crate::error::I18nError;
-pub use crate::middleware::locale_redirect;
+pub use crate::middleware::{CaptureLocaleCookie, locale_redirect};
 pub use crate::negotiate::{
     AcceptLanguageTag, HreflangLink, LocaleInfo, LocaleNegotiator, LocalePath, LocaleProps,
     RedirectDecision, parse_accept_language,
@@ -43,6 +43,16 @@ impl ServiceProvider for I18nServiceProvider {
     }
 
     fn register(&self, app: &mut Registrar) {
+        let cookie_name = app
+            .config()
+            .section::<I18nConfig>()
+            .normalized_cookie_name()
+            .to_owned();
+        app.middleware()
+            .web(|web| {
+                web.prepend(CaptureLocaleCookie::new(cookie_name));
+            });
+
         app.singleton(async |app| {
             let cfg = app.config().section::<I18nConfig>().clone();
             Ok(LocaleNegotiator::from_config(&cfg))

@@ -49,7 +49,8 @@ impl MessageCatalog {
         Ok(catalog)
     }
 
-    /// Loads `<locale>.json` files from `dir` (non-recursive, skipping dotfiles and escaping symlinks).
+    /// Loads `<locale>.json` files from `dir` (non-recursive, skipping dotfiles and rejecting
+    /// symlinks that escape `dir`).
     pub fn from_dir(
         dir: impl AsRef<Path>,
         default_locale: impl Into<String>,
@@ -84,12 +85,14 @@ impl MessageCatalog {
             if !canonical.starts_with(&canonical_root) {
                 return Err(I18nError::PathEscape { path });
             }
+            // Derive extension and locale stem from the directory entry's own filename so
+            // in-root symlinks like `de.json -> en.json` register under `de`, not `en`.
             if canonical.is_file()
-                && canonical
+                && path
                     .extension()
                     .and_then(|e| e.to_str())
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
-                && let Some(stem) = canonical.file_stem().and_then(|s| s.to_str())
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
             {
                 let raw = fs::read_to_string(&canonical).map_err(|source| I18nError::Io {
                     path: canonical.clone(),
@@ -179,22 +182,28 @@ impl MessageCatalog {
     /// ready to serialize as Inertia props so missing keys gracefully fall back to default copy.
     #[must_use]
     pub fn merged_messages(&self, locale: &str) -> Value {
-        let mut base = self
-            .locales
-            .get(&self.default_locale.to_ascii_lowercase())
-            .cloned()
-            .unwrap_or_default();
-
+        let default_key = self.default_locale.to_ascii_lowercase();
         let norm = normalize_locale_code(locale).to_ascii_lowercase();
-        if let Some((primary, _)) = norm.split_once('-')
-            && primary != self.default_locale.to_ascii_lowercase()
-            && let Some(primary_map) = self.locales.get(primary)
+        let primary = norm.split_once('-').map(|(p, _)| p);
+
+        // Merge strictly from lowest precedence to highest precedence, matching `lookup_raw`:
+        // 1. default locale (if distinct from both primary and exact requested locale)
+        // 2. primary subtag of requested locale (if present and distinct from exact locale)
+        // 3. exact requested locale (always last so regional defaults are never overwritten)
+        let mut base = Map::new();
+        if default_key != norm
+            && primary != Some(default_key.as_str())
+            && let Some(default_map) = self.locales.get(&default_key)
+        {
+            deep_merge(&mut base, default_map);
+        }
+        if let Some(p) = primary
+            && p != norm
+            && let Some(primary_map) = self.locales.get(p)
         {
             deep_merge(&mut base, primary_map);
         }
-        if norm != self.default_locale.to_ascii_lowercase()
-            && let Some(locale_map) = self.locales.get(&norm)
-        {
+        if let Some(locale_map) = self.locales.get(&norm) {
             deep_merge(&mut base, locale_map);
         }
 
@@ -270,42 +279,68 @@ fn deep_merge(base: &mut Map<String, Value>, overlay: &Map<String, Value>) {
     }
 }
 
+/// Single-pass placeholder substitution for `{name}` and `:name` tokens.
+///
+/// Replacement values are written verbatim and never re-scanned, preventing placeholder
+/// injection and exponential expansion bombs.
 fn interpolate(template: &str, params: &[(&str, &str)]) -> String {
-    if params.is_empty() {
+    if params.is_empty() || template.is_empty() {
         return template.to_owned();
     }
-    let mut out = template.to_owned();
-    for (name, value) in params {
-        let brace_token = format!("{{{name}}}");
-        if out.contains(&brace_token) {
-            out = out.replace(&brace_token, value);
-        }
-        let colon_token = format!(":{name}");
-        if out.contains(&colon_token) {
-            out = replace_colon_placeholder(&out, &colon_token, value);
-        }
-    }
-    out
-}
 
-fn replace_colon_placeholder(input: &str, token: &str, value: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(pos) = rest.find(token) {
-        out.push_str(&rest[..pos]);
-        let after = &rest[pos + token.len()..];
-        let boundary_ok = after
-            .chars()
-            .next()
-            .is_none_or(|c| !c.is_alphanumeric() && c != '_');
-        if boundary_ok {
-            out.push_str(value);
+    let mut out = String::with_capacity(template.len());
+    let bytes = template.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            let rest = &template[i + 1..];
+            if let Some(close_rel) = rest.find('}') {
+                let candidate = &rest[..close_rel];
+                if !candidate.is_empty()
+                    && !candidate.contains('{')
+                    && let Some((_, val)) = params.iter().find(|(k, _)| *k == candidate)
+                {
+                    out.push_str(val);
+                    i += 1 + close_rel + 1;
+                    continue;
+                }
+            }
+            out.push('{');
+            i += 1;
+        } else if bytes[i] == b':' {
+            let after_colon = &template[i + 1..];
+            // Pick the longest matching parameter name whose following character is a valid boundary.
+            let mut best: Option<(&str, &str)> = None;
+            for &(name, val) in params {
+                if name.is_empty() || !after_colon.starts_with(name) {
+                    continue;
+                }
+                let after_name = &after_colon[name.len()..];
+                let boundary_ok = after_name
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !c.is_alphanumeric() && c != '_');
+                if boundary_ok && best.is_none_or(|(prev, _)| name.len() > prev.len()) {
+                    best = Some((name, val));
+                }
+            }
+            if let Some((name, val)) = best {
+                out.push_str(val);
+                i += 1 + name.len();
+            } else {
+                out.push(':');
+                i += 1;
+            }
         } else {
-            out.push_str(token);
+            let next_special = template[i..]
+                .find(['{', ':'])
+                .map_or(bytes.len(), |rel| i + rel);
+            out.push_str(&template[i..next_special]);
+            i = next_special;
         }
-        rest = after;
     }
-    out.push_str(rest);
+
     out
 }
 

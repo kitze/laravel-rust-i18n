@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use laravel::cookie::{Cookie, SameSite};
+use laravel::cookie::{Cookie, Removal, SameSite};
 use laravel::head::Head;
 use laravel::http::{Method, Request, Response, StatusCode};
 use laravel::time::ToSpan;
@@ -15,6 +15,7 @@ use crate::defaults::{
     is_rtl_locale, native_locale_name, normalize_locale_code,
 };
 use crate::error::I18nError;
+use crate::middleware::CapturedLocaleCookie;
 
 /// One parsed entry from an HTTP `Accept-Language` header.
 #[derive(Debug, Clone, PartialEq)]
@@ -409,6 +410,12 @@ impl LocaleNegotiator {
         &self.cookie_name
     }
 
+    /// Returns the configured geo-IP country header name (default `"cf-ipcountry"`).
+    #[must_use]
+    pub fn country_header(&self) -> &str {
+        &self.country_header
+    }
+
     /// Returns `true` if `locale` matches any supported locale (case-insensitive BCP 47).
     #[must_use]
     pub fn is_supported(&self, locale: &str) -> bool {
@@ -548,10 +555,20 @@ impl LocaleNegotiator {
     }
 
     /// Reads and validates the visitor's explicit locale override from the `site_locale` cookie.
+    ///
+    /// Checks `request.cookie(...)` first (supporting decrypted server-set cookies and non-`web`
+    /// routes), and falls back to the raw cookie captured before `EncryptCookies` on `web` routes
+    /// so client-side JS switchers (`document.cookie = "site_locale=de"`) work out of the box.
     #[must_use]
     pub fn cookie_locale(&self, request: &Request) -> Option<&str> {
-        let raw = request.cookie(&self.cookie_name)?;
-        self.canonical_locale(&raw)
+        if let Some(raw) = request.cookie(&self.cookie_name)
+            && let Some(canonical) = self.canonical_locale(&raw)
+        {
+            return Some(canonical);
+        }
+        request
+            .extension::<CapturedLocaleCookie>()
+            .and_then(|captured| self.canonical_locale(&captured.0))
     }
 
     /// Resolves the effective active locale for `request`:
@@ -633,10 +650,11 @@ impl LocaleNegotiator {
         if let Some(canonical) = self.canonical_locale(first)
             && !canonical.eq_ignore_ascii_case(&self.default_locale)
         {
-            let inner = if rest.is_empty() {
+            let rest_clean = rest.trim_start_matches('/');
+            let inner = if rest_clean.is_empty() {
                 "/".to_owned()
             } else {
-                format!("/{rest}")
+                format!("/{rest_clean}")
             };
             return LocalePath {
                 locale: canonical.to_owned(),
@@ -652,6 +670,9 @@ impl LocaleNegotiator {
 
     /// Computes where a language switcher navigating to `target_locale` should land, preserving
     /// any query string and staying on the same path if the route has no localized twin.
+    ///
+    /// Rejects protocol-relative paths (`//...`), backslashes, and control characters to prevent
+    /// open redirects and header injection.
     pub fn switch_target(
         &self,
         pathname: &str,
@@ -661,20 +682,49 @@ impl LocaleNegotiator {
         let canonical = self
             .canonical_locale(target_locale)
             .ok_or_else(|| I18nError::UnsupportedLocale(target_locale.to_owned()))?;
-        let split = self.split_locale_path(pathname);
+        let trimmed_path = pathname.trim();
+        if trimmed_path.starts_with("//")
+            || trimmed_path.contains('\\')
+            || trimmed_path.chars().any(char::is_control)
+        {
+            return Err(I18nError::InvalidConfig(
+                "switch_target pathname must be a safe same-origin path".to_owned(),
+            ));
+        }
+        if let Some(q) = query
+            && (q.chars().any(char::is_control) || q.contains('#'))
+        {
+            return Err(I18nError::InvalidConfig(
+                "switch_target query must not contain control characters or fragments".to_owned(),
+            ));
+        }
+        let split = self.split_locale_path(trimmed_path);
         let destination = if self.has_localized_equivalent(&split.path) {
             self.localized_path(canonical, &split.path)
         } else {
-            normalize_pathname(pathname)
+            normalize_pathname(trimmed_path)
         };
         Ok(append_query(destination, query))
+    }
+
+    /// Returns whether a pass-through response for `request` depended on locale negotiation
+    /// headers/cookies and should carry a `Vary` header for shared caches.
+    pub(crate) fn should_vary_response(&self, request: &Request) -> bool {
+        if !self.redirect_enabled || !matches!(*request.method(), Method::GET | Method::HEAD) {
+            return false;
+        }
+        let pathname = request.path();
+        let split = self.split_locale_path(pathname);
+        split.locale.eq_ignore_ascii_case(&self.default_locale)
+            && self.has_localized_equivalent(&split.path)
     }
 
     /// Evaluates whether an incoming request should receive an SEO-safe `302` locale redirect.
     ///
     /// Rules (mirroring `gifs` production `locale-redirect.ts`):
     /// - Only `GET` and `HEAD` requests.
-    /// - Only unprefixed paths matching `localizable_paths`.
+    /// - Only unprefixed paths matching `localizable_paths` (already-localized paths like `/de`
+    ///   never redirect, even under a `/*` wildcard).
     /// - Never search-engine, social, AI, or CLI crawlers (`is_bot`).
     /// - Never visitors with a valid `site_locale` cookie.
     /// - Never when detected locale is absent or equals `default_locale`.
@@ -688,7 +738,14 @@ impl LocaleNegotiator {
             return RedirectDecision::None;
         }
         let pathname = request.path();
-        if !self.has_localized_equivalent(pathname) {
+        if pathname.contains('\\') || pathname.chars().any(char::is_control) {
+            return RedirectDecision::None;
+        }
+        let split = self.split_locale_path(pathname);
+        if !split.locale.eq_ignore_ascii_case(&self.default_locale) {
+            return RedirectDecision::None;
+        }
+        if !self.has_localized_equivalent(&split.path) {
             return RedirectDecision::None;
         }
         if self.is_bot_request(request) {
@@ -704,7 +761,7 @@ impl LocaleNegotiator {
             return RedirectDecision::None;
         }
 
-        let target_path = self.localized_path(detected, pathname);
+        let target_path = self.localized_path(detected, &split.path);
         let location = append_query(target_path, request.uri().query());
         RedirectDecision::Redirect {
             locale: detected.to_owned(),
@@ -716,25 +773,39 @@ impl LocaleNegotiator {
 
     /// Builds the client-readable `site_locale` preference cookie (`HttpOnly=false` by default,
     /// `SameSite=Lax`, configurable max-age).
+    ///
+    /// Note: When serving this cookie from routes in the `web` middleware group and you also want
+    /// browser JavaScript to read the server-set value in plaintext, include the cookie name in
+    /// `EncryptCookies::except([negotiator.cookie_name()])`. Incoming plaintext cookies written by
+    /// client JavaScript are already preserved automatically by [`crate::I18nServiceProvider`].
     pub fn build_locale_cookie(&self, locale: &str) -> Result<Cookie, I18nError> {
         let canonical = self
             .canonical_locale(locale)
             .ok_or_else(|| I18nError::UnsupportedLocale(locale.to_owned()))?;
-        let secure = self.cookie_secure
-            || (laravel::context::Context::current().is_some()
-                && laravel::config().app.url.starts_with("https://"));
 
-        Ok(Cookie::new(self.cookie_name.clone(), canonical.to_owned())
+        let mut cookie = Cookie::new(self.cookie_name.clone(), canonical.to_owned())
             .path("/")
             .max_age(self.cookie_max_age_secs.seconds())
             .same_site(SameSite::Lax)
-            .http_only(self.cookie_http_only)
-            .secure(secure))
+            .http_only(self.cookie_http_only);
+        if self.cookie_secure {
+            cookie = cookie.secure(true);
+        }
+        Ok(cookie)
     }
 
-    /// Builds a removal cookie to clear the visitor's explicit `site_locale` choice.
+    /// Builds an expired removal cookie (`Max-Age=0`, epoch `Expires`) to clear the visitor's
+    /// explicit `site_locale` choice whether passed to `with_cookie` or `without_cookie`.
     pub fn removal_cookie(&self) -> Cookie {
-        Cookie::new(self.cookie_name.clone(), "").path("/")
+        let mut cookie = Cookie::from(Removal::from(
+            Cookie::new(self.cookie_name.clone(), "").path("/"),
+        ))
+        .same_site(SameSite::Lax)
+        .http_only(self.cookie_http_only);
+        if self.cookie_secure {
+            cookie = cookie.secure(true);
+        }
+        cookie
     }
 
     /// Builds `hreflang` alternate links (`x-default` + every supported locale) for `canonical_path`.
@@ -843,20 +914,11 @@ impl LocaleNegotiator {
 }
 
 fn normalize_pathname(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "/" {
-        return "/".to_owned();
-    }
-    let with_leading = if trimmed.starts_with('/') {
-        trimmed.to_owned()
-    } else {
-        format!("/{trimmed}")
-    };
-    let stripped = with_leading.trim_end_matches('/');
+    let stripped = raw.trim().trim_start_matches('/').trim_end_matches('/');
     if stripped.is_empty() {
         "/".to_owned()
     } else {
-        stripped.to_owned()
+        format!("/{stripped}")
     }
 }
 

@@ -339,3 +339,211 @@ async fn seo_safe_redirects_bot_bypass_cookie_override_and_hreflang_render(
 
     Ok(())
 }
+
+#[test]
+fn hardening_switch_target_split_locale_merge_precedence_and_single_pass_interpolation() {
+    let neg = LocaleNegotiator::gifs_default().with_localizable_paths(&["/*"]);
+
+    // Protocol-relative, backslash, and control-char inputs are rejected in switch_target.
+    assert!(neg.switch_target("//evil.com/path", None, "en").is_err());
+    assert!(neg.switch_target("/\\evil.com", None, "de").is_err());
+    assert!(neg.switch_target("/tools\r\nX-Injected: 1", None, "de").is_err());
+    assert!(neg.switch_target("/tools", Some("a=1\r\nX: 2"), "de").is_err());
+    assert!(neg.switch_target("/tools", Some("a=1#frag"), "de").is_err());
+
+    // Double slash after locale prefix collapses to a safe single leading slash.
+    let split = neg.split_locale_path("/de//evil.com");
+    assert_eq!(split.locale, "de");
+    assert_eq!(split.path, "/evil.com");
+    assert_eq!(
+        neg.switch_target("/de//evil.com", None, "en").unwrap(),
+        "/evil.com"
+    );
+
+    // Regional default locale ("en-GB") must take precedence over primary ("en") in merged_messages.
+    let mut regional = MessageCatalog::new("en-GB");
+    regional
+        .insert_json_str("en", r#"{"Hero":{"colour":"color","only_en":"shared"}}"#)
+        .unwrap();
+    regional
+        .insert_json_str("en-GB", r#"{"Hero":{"colour":"colour"}}"#)
+        .unwrap();
+    let merged = regional.merged_messages("en-GB");
+    assert_eq!(merged["Hero"]["colour"], "colour");
+    assert_eq!(merged["Hero"]["only_en"], "shared");
+
+    // Single-pass interpolation never reparses substituted values (no injection / exponential blowup).
+    let mut interp = MessageCatalog::new("en");
+    interp
+        .insert_json_str("en", r#"{"msg":"{name}: {role}","bomb":"{a0}"}"#)
+        .unwrap();
+    assert_eq!(
+        interp.t("en", "msg", &[("name", "{role}"), ("role", "admin")]),
+        "{role}: admin"
+    );
+    let bomb_params: Vec<(String, String)> = (0..30)
+        .map(|i| (format!("a{i}"), format!("{{a{}}}{{a{}}}", i + 1, i + 1)))
+        .collect();
+    let bomb_refs: Vec<(&str, &str)> = bomb_params
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let out = interp.t("en", "bomb", &bomb_refs);
+    assert_eq!(out, "{a1}{a1}");
+}
+
+#[cfg(unix)]
+#[test]
+fn catalog_from_dir_registers_in_root_symlink_under_link_locale_name() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("en.json"), r#"{"Title":"Hello"}"#).unwrap();
+    symlink(dir.path().join("en.json"), dir.path().join("de.json")).unwrap();
+
+    let catalog = MessageCatalog::from_dir(dir.path(), "en").unwrap();
+    assert!(catalog.has_locale("en"));
+    assert!(catalog.has_locale("de"));
+    assert_eq!(catalog.t("de", "Title", &[]), "Hello");
+}
+
+fn create_wildcard_web_app() -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(I18nServiceProvider);
+        })
+        .with_envs([
+            ("APP_URL", "http://internal.local"),
+            ("SESSION_SECURE_COOKIE", "true"),
+            ("I18N_REDIRECT_ENABLED", "true"),
+            ("I18N_DEFAULT_LOCALE", "en"),
+            ("I18N_LOCALIZABLE_PATHS", "/*"),
+            ("I18N_COUNTRY_HEADER", "X-Geo-Country"),
+            ("I18N_COOKIE_NAME", "site_locale"),
+        ])
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route
+                    .get("/", |neg: Inject<LocaleNegotiator>, req: Request| async move {
+                        Response::new(neg.resolve_request_locale(&req).to_owned())
+                            .with_header("vary", "Accept-Encoding")
+                    })
+                    .middleware(locale_redirect);
+
+                route
+                    .get(
+                        "/de",
+                        |neg: Inject<LocaleNegotiator>, req: Request| async move {
+                            Response::new(neg.resolve_request_locale(&req).to_owned())
+                        },
+                    )
+                    .middleware(locale_redirect);
+
+                route
+                    .get(
+                        "/de/tools",
+                        |neg: Inject<LocaleNegotiator>, req: Request| async move {
+                            Response::new(neg.resolve_request_locale(&req).to_owned())
+                        },
+                    )
+                    .middleware(locale_redirect);
+
+                route.post("/set", |neg: Inject<LocaleNegotiator>| async move {
+                    let cookie = neg.build_locale_cookie("de").expect("cookie");
+                    Response::new("set").with_cookie(cookie)
+                });
+
+                route.post("/clear", |neg: Inject<LocaleNegotiator>| async move {
+                    let cookie = neg.removal_cookie();
+                    Response::new("cleared").with_cookie(cookie)
+                });
+            });
+        })
+        .create()
+}
+
+#[laravel::test(app = create_wildcard_web_app)]
+async fn wildcard_no_loop_web_plaintext_cookie_vary_and_cookie_security(
+    app: Application,
+) -> laravel::Result<()> {
+    // 1. Already-localized `/de` and `/de/tools` must NOT redirect under `/*` (no /de -> /de/de loop).
+    let de_root = app
+        .get("/de")
+        .header("accept-language", "de-DE")
+        .header("user-agent", "Mozilla/5.0 Chrome/131.0")
+        .await;
+    de_root.assert_ok();
+    assert_eq!(de_root.text(), "de");
+
+    let de_sub = app
+        .get("/de/tools")
+        .header("accept-language", "fr-FR")
+        .header("user-agent", "Mozilla/5.0 Chrome/131.0")
+        .await;
+    de_sub.assert_ok();
+    assert_eq!(de_sub.text(), "de");
+
+    // 2. Plaintext JS-set cookie on `web` group (with EncryptCookies active) prevents redirect!
+    let js_override = app
+        .get("/")
+        .header("accept-language", "de-DE")
+        .header("x-geo-country", "DE")
+        .header("cookie", "site_locale=en")
+        .await;
+    js_override.assert_ok();
+    assert_eq!(js_override.text(), "en");
+    // Pass-through localizable response appends Vary tokens (including custom country header)
+    // while preserving the handler's existing `Accept-Encoding` token.
+    let pass_vary = js_override.header("vary").expect("pass-through vary");
+    assert!(pass_vary.contains("Accept-Encoding"), "vary={pass_vary}");
+    assert!(pass_vary.contains("Accept-Language"), "vary={pass_vary}");
+    assert!(pass_vary.contains("X-Geo-Country"), "vary={pass_vary}");
+    assert!(pass_vary.contains("Cookie"), "vary={pass_vary}");
+
+    // 3. Redirect on custom country header emits that header in `Vary`.
+    let geo_redir = app
+        .get("/")
+        .header("x-geo-country", "JP")
+        .header("user-agent", "Mozilla/5.0 Chrome/131.0")
+        .await;
+    geo_redir.assert_status(302);
+    assert_eq!(geo_redir.header("location"), Some("/ja"));
+    assert_eq!(
+        geo_redir.header("vary"),
+        Some("Accept-Language, X-Geo-Country, Cookie")
+    );
+
+    // 4. `build_locale_cookie` honors `SESSION_SECURE_COOKIE=true` even behind HTTP `APP_URL`.
+    let set_resp = app.post("/set").await;
+    set_resp.assert_ok();
+    let set_cookie = set_resp.header("set-cookie").expect("set-cookie");
+    let lower_set = set_cookie.to_ascii_lowercase();
+    assert!(lower_set.contains("secure"), "expected Secure flag: {set_cookie}");
+    assert!(!lower_set.contains("httponly"), "expected HttpOnly=false: {set_cookie}");
+
+    // 5. `removal_cookie` with `with_cookie` expires the cookie immediately (`Max-Age=0`) and
+    // preserves `SameSite=Lax`, `HttpOnly=false`, and `Secure`.
+    let clear_resp = app.post("/clear").await;
+    clear_resp.assert_ok();
+    let clear_cookie = clear_resp.header("set-cookie").expect("clear set-cookie");
+    let lower_clear = clear_cookie.to_ascii_lowercase();
+    assert!(
+        lower_clear.contains("max-age=0"),
+        "expected Max-Age=0 on removal cookie: {clear_cookie}"
+    );
+    assert!(
+        lower_clear.contains("samesite=lax"),
+        "expected SameSite=Lax on removal cookie: {clear_cookie}"
+    );
+    assert!(
+        lower_clear.contains("secure"),
+        "expected Secure on removal cookie: {clear_cookie}"
+    );
+    assert!(
+        !lower_clear.contains("httponly"),
+        "expected HttpOnly=false on removal cookie: {clear_cookie}"
+    );
+
+    Ok(())
+}
