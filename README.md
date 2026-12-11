@@ -201,7 +201,7 @@ SEO\-safe locale negotiation, bot\-aware 302 geo/Accept\-Language redirects, hre
 
 # laravel-rust-i18n
 
-SEO-safe **locale negotiation, bot-aware geo redirects, `hreflang` head builders, Inertia shared props, and JSON message catalogs** for **Laravel for Rust** (`laravel-rust >= 0.2.0`).
+SEO-safe **locale negotiation, bot-aware geo redirects, `hreflang` head builders, Inertia shared props, and JSON message catalogs** for **Laravel for Rust** (`laravel-rust >= 0.3.0`).
 
 ## Features
 
