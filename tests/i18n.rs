@@ -5,8 +5,8 @@ use laravel::head::{self, Head};
 use laravel::http::{Request, Response};
 use laravel::testing::prelude::*;
 use laravel_rust_i18n::{
-    DEFAULT_GIFS_LOCALES, I18nServiceProvider, LOCALE_VARY_HEADER, LocaleNegotiator,
-    MessageCatalog, locale_redirect, parse_accept_language,
+    DEFAULT_GIFS_LOCALES, I18nError, I18nServiceProvider, LOCALE_VARY_HEADER, LocaleNegotiator,
+    MessageCatalog, is_rtl_locale, locale_redirect, parse_accept_language,
 };
 
 #[test]
@@ -544,6 +544,264 @@ async fn wildcard_no_loop_web_plaintext_cookie_vary_and_cookie_security(
         !lower_clear.contains("httponly"),
         "expected HttpOnly=false on removal cookie: {clear_cookie}"
     );
+
+    Ok(())
+}
+
+#[test]
+fn accept_language_exclusions_qvalue_grammar_and_progressive_bcp47_lookup() {
+    // Reject invalid HTTP qvalues and duplicate q parameters; accept valid boundaries.
+    let parsed = parse_accept_language(
+        "fr;q=1e0, es;q=+0.9, it;q=0.1234, nl;q=0.8;q=0.9, de;q=0.999, ja;q=1.000, ko;q=0.001",
+    );
+    let tags: Vec<&str> = parsed.iter().map(|t| t.tag.as_str()).collect();
+    assert_eq!(tags, vec!["ja", "de", "ko"]);
+
+    // Country fallback must honor explicit q=0 exclusions.
+    let gifs = LocaleNegotiator::gifs_default();
+    assert_eq!(
+        gifs.detect_locale_from_headers(Some("de;q=0"), Some("DE")),
+        None
+    );
+    assert_eq!(
+        gifs.detect_locale_from_headers(Some("de;q=0, fr;q=0.5"), Some("DE")),
+        Some("fr")
+    );
+    assert_eq!(
+        gifs.detect_locale_from_headers(Some("*;q=0"), Some("JP")),
+        None
+    );
+    // Specific regional exclusion `de-AT;q=0` does not exclude `de` when only `de` is supported.
+    assert_eq!(
+        gifs.detect_locale_from_headers(Some("de-AT;q=0"), Some("DE")),
+        Some("de")
+    );
+    // When `de;q=0` is set and `de-AT` is not supported, `de-AT;q=0.8` falling back to `de` is excluded.
+    assert_eq!(
+        gifs.detect_locale_from_headers(Some("de;q=0, de-AT;q=0.8"), Some("DE")),
+        None
+    );
+    // When `de-AT` IS supported, more specific `de-AT;q=0.8` overrides `de;q=0`.
+    let with_regional = LocaleNegotiator::new("en", &["en", "de", "de-AT"]).unwrap();
+    assert_eq!(
+        with_regional.detect_locale_from_headers(Some("de;q=0, de-AT;q=0.8"), Some("DE")),
+        Some("de-AT")
+    );
+
+    // Progressive BCP 47 prefix truncation preserves 3-part supported locales.
+    let chinese = LocaleNegotiator::new("en", &["en", "zh-Hant", "zh-Hant-TW"]).unwrap();
+    assert_eq!(
+        chinese.match_accept_language(Some("zh-Hant-TW-u-ca-gregory")),
+        Some("zh-Hant-TW")
+    );
+    let chinese_two = LocaleNegotiator::new("en", &["en", "zh-Hant"]).unwrap();
+    assert_eq!(
+        chinese_two.match_accept_language(Some("zh-Hant-TW-u-ca-gregory")),
+        Some("zh-Hant")
+    );
+}
+
+#[test]
+fn route_prefix_validation_trailing_wildcards_switch_target_and_rtl_scripts() {
+    let neg = LocaleNegotiator::gifs_default()
+        .with_localizable_paths(&["/", "/tools/*", "/products-*", "/exact"]);
+
+    // Malformed locale segments must NOT be stripped as locale prefixes.
+    let bad1 = neg.split_locale_path("/de-/about");
+    assert_eq!(bad1.locale, "en");
+    assert_eq!(bad1.path, "/de-/about");
+
+    let bad2 = neg.split_locale_path("/_de/about");
+    assert_eq!(bad2.locale, "en");
+    assert_eq!(bad2.path, "/_de/about");
+
+    let bad3 = neg.split_locale_path("/de__/about");
+    assert_eq!(bad3.locale, "en");
+    assert_eq!(bad3.path, "/de__/about");
+
+    // Valid uppercase/lowercase prefixes continue to resolve.
+    let ok_upper = neg.split_locale_path("/DE/about");
+    assert_eq!(ok_upper.locale, "de");
+    assert_eq!(ok_upper.path, "/about");
+
+    // Trailing wildcard patterns distinguish segment `/*` from textual `-*`.
+    assert!(neg.has_localized_equivalent("/tools"));
+    assert!(neg.has_localized_equivalent("/tools/compress"));
+    assert!(!neg.has_localized_equivalent("/toolshed"));
+    assert!(neg.has_localized_equivalent("/products-sale"));
+    assert!(neg.has_localized_equivalent("/products-2026/a"));
+    assert!(!neg.has_localized_equivalent("/products"));
+    assert!(neg.has_localized_equivalent("/exact"));
+    assert!(!neg.has_localized_equivalent("/exact/sub"));
+
+    // Non-localizable switch_target preserves trailing slash verbatim.
+    assert_eq!(
+        neg.switch_target("/app/settings/", Some("tab=billing"), "de")
+            .unwrap(),
+        "/app/settings/?tab=billing"
+    );
+
+    // Script-aware RTL detection propagates to Inertia props.
+    assert!(is_rtl_locale("pa-Arab"));
+    assert!(is_rtl_locale("az-Arab"));
+    assert!(!is_rtl_locale("ar-Latn"));
+    assert!(is_rtl_locale("he"));
+    assert!(!is_rtl_locale("en"));
+
+    let script_neg =
+        LocaleNegotiator::new("en", &["en", "he", "pa-Arab", "az-Arab", "ar-Latn"]).unwrap();
+    let pa_props = script_neg.inertia_props("pa-Arab", None);
+    assert_eq!(pa_props.dir, "rtl");
+    let ar_latn_props = script_neg.inertia_props("ar-Latn", None);
+    assert_eq!(ar_latn_props.dir, "ltr");
+    let find_rtl = |code: &str| {
+        pa_props
+            .supported_locales
+            .iter()
+            .find(|l| l.code == code)
+            .unwrap()
+            .rtl
+    };
+    assert!(find_rtl("pa-Arab"));
+    assert!(find_rtl("az-Arab"));
+    assert!(!find_rtl("ar-Latn"));
+    assert!(find_rtl("he"));
+    assert!(!find_rtl("en"));
+}
+
+#[test]
+fn catalog_canonicalizes_dotted_keys_validates_schema_and_handles_dir_edge_cases() {
+    // Flat default + nested override agree across t(), namespace(), merged_messages().
+    let cat1 = MessageCatalog::from_embedded(
+        "en",
+        &[
+            ("en", r#"{"Home.title":"Hello","Home.sub":"Welcome"}"#),
+            ("de", r#"{"Home":{"title":"Hallo"}}"#),
+        ],
+    )
+    .unwrap();
+    assert_eq!(cat1.t("de", "Home.title", &[]), "Hallo");
+    assert_eq!(cat1.t("de", "Home.sub", &[]), "Welcome");
+    assert_eq!(cat1.namespace("de", "Home.title").unwrap(), "Hallo");
+    assert_eq!(cat1.merged_messages("de")["Home"]["title"], "Hallo");
+    assert_eq!(cat1.merged_messages("de")["Home"]["sub"], "Welcome");
+
+    // Nested default + flat override agree across all accessors.
+    let cat2 = MessageCatalog::from_embedded(
+        "en",
+        &[
+            ("en", r#"{"Home":{"title":"Hello","sub":"Welcome"}}"#),
+            ("de", r#"{"Home.title":"Hallo"}"#),
+        ],
+    )
+    .unwrap();
+    assert_eq!(cat2.t("de", "Home.title", &[]), "Hallo");
+    assert_eq!(cat2.namespace("de", "Home.title").unwrap(), "Hallo");
+    assert_eq!(cat2.merged_messages("de")["Home"]["title"], "Hallo");
+
+    // Null overrides act as absent translations and preserve fallback everywhere.
+    let cat_null = MessageCatalog::from_embedded(
+        "en",
+        &[
+            ("en", r#"{"Home":{"title":"Hello"}}"#),
+            ("de", r#"{"Home":{"title":null}}"#),
+        ],
+    )
+    .unwrap();
+    assert_eq!(cat_null.t("de", "Home.title", &[]), "Hello");
+    assert_eq!(cat_null.merged_messages("de")["Home"]["title"], "Hello");
+
+    // Numeric leaf and object-to-string conflicts are rejected.
+    let err_num = MessageCatalog::from_embedded("en", &[("en", r#"{"Home":{"count":42}}"#)]);
+    assert!(matches!(err_num, Err(I18nError::InvalidCatalog { .. })));
+
+    let err_conflict = MessageCatalog::from_embedded(
+        "en",
+        &[
+            ("en", r#"{"Home":{"title":"Hello"}}"#),
+            ("de", r#"{"Home":"Oops"}"#),
+        ],
+    );
+    assert!(matches!(err_conflict, Err(I18nError::InvalidCatalog { .. })));
+
+    // Duplicate normalized filenames in directory are rejected deterministically.
+    let dup_dir = tempfile::tempdir().unwrap();
+    fs::write(dup_dir.path().join("pt_BR.json"), r#"{"Title":"Oi"}"#).unwrap();
+    fs::write(dup_dir.path().join("pt-BR.json"), r#"{"Title":"Olá"}"#).unwrap();
+    let dup_err = MessageCatalog::from_dir(dup_dir.path(), "en");
+    assert!(matches!(dup_err, Err(I18nError::InvalidCatalog { .. })));
+}
+
+#[cfg(unix)]
+#[test]
+fn catalog_from_dir_ignores_unrelated_dangling_non_json_entries() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("en.json"), r#"{"Title":"Hello"}"#).unwrap();
+    symlink(
+        dir.path().join("does-not-exist.txt"),
+        dir.path().join("README.txt"),
+    )
+    .unwrap();
+
+    let catalog = MessageCatalog::from_dir(dir.path(), "en").unwrap();
+    assert_eq!(catalog.t("en", "Title", &[]), "Hello");
+}
+
+fn create_direct_redirect_app() -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(I18nServiceProvider);
+        })
+        .with_envs([
+            ("I18N_REDIRECT_ENABLED", "true"),
+            ("I18N_DEFAULT_LOCALE", "en"),
+            ("I18N_LOCALIZABLE_PATHS", "/,/tools/*"),
+            ("I18N_COUNTRY_HEADER", "X-Geo-Country"),
+        ])
+        .with_routing(|routing, _| {
+            routing.routes(|route| {
+                route.get(
+                    "/tools/compress",
+                    |neg: Inject<LocaleNegotiator>, req: Request| async move {
+                        neg.redirect_decision(&req)
+                            .into_response()
+                            .unwrap_or_else(|| Response::new("no-redirect"))
+                    },
+                );
+            });
+        })
+        .create()
+}
+
+#[laravel::test(app = create_direct_redirect_app)]
+async fn direct_redirect_decision_uses_custom_country_vary_and_preserves_raw_queries(
+    app: Application,
+) -> laravel::Result<()> {
+    let double_q = app
+        .get("/tools/compress??quality=80")
+        .header("x-geo-country", "DE")
+        .header("user-agent", "Mozilla/5.0 Chrome/131.0")
+        .await;
+    double_q.assert_status(302);
+    assert_eq!(
+        double_q.header("location"),
+        Some("/de/tools/compress??quality=80")
+    );
+    assert_eq!(
+        double_q.header("vary"),
+        Some("Accept-Language, X-Geo-Country, Cookie")
+    );
+
+    let empty_q = app
+        .get("/tools/compress?")
+        .header("accept-language", "fr-FR")
+        .header("user-agent", "Mozilla/5.0 Chrome/131.0")
+        .await;
+    empty_q.assert_status(302);
+    assert_eq!(empty_q.header("location"), Some("/fr/tools/compress?"));
 
     Ok(())
 }

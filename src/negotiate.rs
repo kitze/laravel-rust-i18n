@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use laravel::cookie::{Cookie, Removal, SameSite};
@@ -28,71 +29,157 @@ pub struct AcceptLanguageTag {
     pub quality: f32,
 }
 
+struct ParsedAcceptLanguage {
+    accepted: Vec<AcceptLanguageTag>,
+    excluded: Vec<String>,
+}
+
 /// Parses an HTTP `Accept-Language` header into entries sorted by descending `q=` weight,
 /// preserving header order on ties and discarding zero/invalid weights.
 #[must_use]
 pub fn parse_accept_language(header: &str) -> Vec<AcceptLanguageTag> {
-    let mut indexed: Vec<(usize, AcceptLanguageTag)> = header
-        .split(',')
-        .enumerate()
-        .filter_map(|(idx, part)| {
-            let mut segments = part.trim().split(';');
-            let raw_tag = segments.next()?.trim();
-            if raw_tag.is_empty() || raw_tag == "*" {
-                return None;
+    parse_accept_language_detailed(header).accepted
+}
+
+fn parse_accept_language_detailed(header: &str) -> ParsedAcceptLanguage {
+    let mut indexed: Vec<(usize, u16, AcceptLanguageTag)> = Vec::new();
+    let mut excluded: Vec<String> = Vec::new();
+
+    for (idx, part) in header.split(',').enumerate() {
+        let mut segments = part.trim().split(';');
+        let Some(raw_tag) = segments.next().map(str::trim) else {
+            continue;
+        };
+        if raw_tag.is_empty() {
+            continue;
+        }
+
+        let is_wildcard = raw_tag == "*";
+        let normalized = if is_wildcard {
+            "*".to_owned()
+        } else {
+            if !is_valid_locale_segment(raw_tag) {
+                continue;
             }
-            let normalized = normalize_locale_code(raw_tag);
-            if normalized.is_empty()
-                || !normalized
+            let norm = normalize_locale_code(raw_tag);
+            if norm.is_empty()
+                || !norm
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-')
             {
-                return None;
+                continue;
             }
+            norm
+        };
 
-            let mut quality = 1.0f32;
-            for param in segments {
-                let param = param.trim();
-                if let Some((k, v)) = param.split_once('=')
-                    && k.trim().eq_ignore_ascii_case("q")
-                {
-                    let Ok(parsed) = v.trim().parse::<f32>() else {
-                        return None;
-                    };
-                    if !parsed.is_finite() || parsed <= 0.0 || parsed > 1.0 {
-                        return None;
-                    }
-                    quality = parsed;
+        let mut q_thousandths: u16 = 1000;
+        let mut seen_q = false;
+        let mut invalid = false;
+        for param in segments {
+            let param = param.trim();
+            if param.is_empty() {
+                continue;
+            }
+            if let Some((k, v)) = param.split_once('=')
+                && k.trim().eq_ignore_ascii_case("q")
+            {
+                if seen_q {
+                    invalid = true;
+                    break;
                 }
+                seen_q = true;
+                let Some(parsed) = parse_qvalue_thousandths(v.trim()) else {
+                    invalid = true;
+                    break;
+                };
+                q_thousandths = parsed;
             }
+        }
+        if invalid {
+            continue;
+        }
 
-            let primary = normalized
-                .split('-')
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if primary.is_empty() {
-                return None;
+        if q_thousandths == 0 {
+            if !excluded
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&normalized))
+            {
+                excluded.push(normalized);
             }
+            continue;
+        }
 
-            Some((
-                idx,
-                AcceptLanguageTag {
-                    tag: normalized,
-                    primary,
-                    quality,
-                },
-            ))
-        })
-        .collect();
+        if is_wildcard {
+            continue;
+        }
 
-    indexed.sort_by(|(idx_a, a), (idx_b, b)| {
-        b.quality
-            .total_cmp(&a.quality)
-            .then_with(|| idx_a.cmp(idx_b))
-    });
+        let primary = normalized
+            .split('-')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if primary.is_empty() {
+            continue;
+        }
 
-    indexed.into_iter().map(|(_, tag)| tag).collect()
+        indexed.push((
+            idx,
+            q_thousandths,
+            AcceptLanguageTag {
+                tag: normalized,
+                primary,
+                quality: f32::from(q_thousandths) / 1000.0,
+            },
+        ));
+    }
+
+    indexed.sort_by(|(idx_a, q_a, _), (idx_b, q_b, _)| q_b.cmp(q_a).then_with(|| idx_a.cmp(idx_b)));
+
+    ParsedAcceptLanguage {
+        accepted: indexed.into_iter().map(|(_, _, tag)| tag).collect(),
+        excluded,
+    }
+}
+
+/// Parses an RFC 9110 `qvalue` (`( "0" [ "." 0*3DIGIT ] ) / ( "1" [ "." 0*3("0") ] )`)
+/// into integer thousandths in `0..=1000`.
+fn parse_qvalue_thousandths(raw: &str) -> Option<u16> {
+    if raw == "0" {
+        return Some(0);
+    }
+    if raw == "1" {
+        return Some(1000);
+    }
+    if let Some(frac) = raw.strip_prefix("0.") {
+        if frac.len() > 3 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let mut value: u16 = 0;
+        let mut scale: u16 = 100;
+        for b in frac.bytes() {
+            value += u16::from(b - b'0') * scale;
+            scale /= 10;
+        }
+        return Some(value);
+    }
+    if let Some(frac) = raw.strip_prefix("1.") {
+        if frac.len() > 3 || !frac.bytes().all(|b| b == b'0') {
+            return None;
+        }
+        return Some(1000);
+    }
+    None
+}
+
+/// Returns `true` when `raw` is a well-formed locale token with nonempty ASCII alphanumeric
+/// subtags separated by single `-` or `_` delimiters (rejecting leading, trailing, or
+/// consecutive separators such as `de-`, `_de`, or `de__`).
+fn is_valid_locale_segment(raw: &str) -> bool {
+    if raw.is_empty() {
+        return false;
+    }
+    raw.split(['-', '_'])
+        .all(|subtag| !subtag.is_empty() && subtag.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
 /// Result of splitting a URL pathname into its locale prefix and canonical unprefixed path.
@@ -142,12 +229,12 @@ pub enum RedirectDecision {
     /// Stay on the requested URL (bot, non-GET/HEAD, cookie override, non-localizable path, or
     /// default locale matched).
     None,
-    /// Emit a `302 Found` redirect with `Vary: Accept-Language, CF-IPCountry, Cookie`.
+    /// Emit a `302 Found` redirect with `Vary: Accept-Language, <country-header>, Cookie`.
     Redirect {
         locale: String,
         location: String,
         status: StatusCode,
-        vary: &'static str,
+        vary: Cow<'static, str>,
     },
 }
 
@@ -182,7 +269,7 @@ impl RedirectDecision {
                 Response::new(())
                     .with_status(status)
                     .with_header("location", location)
-                    .with_header("vary", vary),
+                    .with_header("vary", vary.as_ref()),
             ),
         }
     }
@@ -460,38 +547,35 @@ impl LocaleNegotiator {
     #[must_use]
     pub fn match_accept_language(&self, header: Option<&str>) -> Option<&str> {
         let header = header?;
-        for entry in parse_accept_language(header) {
-            if let Some(matched) = self.resolve_tag(&entry.tag, &entry.primary) {
+        let parsed = parse_accept_language_detailed(header);
+        self.match_parsed_accept_language(&parsed)
+    }
+
+    fn match_parsed_accept_language(&self, parsed: &ParsedAcceptLanguage) -> Option<&str> {
+        for entry in &parsed.accepted {
+            if let Some(matched) = self.resolve_tag(&entry.tag)
+                && !self.is_matched_locale_excluded(matched, &entry.tag, &parsed.excluded)
+            {
                 return Some(matched);
             }
         }
         None
     }
 
-    fn resolve_tag(&self, normalized_tag: &str, primary: &str) -> Option<&str> {
-        // 1. Exact BCP 47 match (e.g. `zh-Hant`, `pt-BR`, `en`, `nb`).
-        if let Some(exact) = self.canonical_locale(normalized_tag) {
-            return Some(exact);
-        }
-
-        // 2. Full-tag alias (e.g. `zh-hk` → `zh-Hant` or `zh`, `pt-br` → `pt-BR` or `pt`).
-        let full_lower = normalized_tag.to_ascii_lowercase();
-        if let Some(targets) = self.language_aliases.get(&full_lower) {
-            for target in targets {
-                if let Some(matched) = self.canonical_locale(target) {
-                    return Some(matched);
-                }
-            }
-        }
-
-        // 3. Language+script prefix if a 3-part tag like `zh-Hant-TW` was passed.
+    fn resolve_tag(&self, normalized_tag: &str) -> Option<&str> {
+        // Progressive RFC 4647-style prefix truncation from most-specific to primary subtag,
+        // skipping dangling 1-character extension/private-use singletons (`-u`, `-t`, `-x`).
         let parts: Vec<&str> = normalized_tag.split('-').collect();
-        if parts.len() >= 2 {
-            let two_part = format!("{}-{}", parts[0], parts[1]);
-            if let Some(matched) = self.canonical_locale(&two_part) {
+        for len in (1..=parts.len()).rev() {
+            if len > 1 && parts[len - 1].len() == 1 {
+                continue;
+            }
+            let candidate = parts[..len].join("-");
+            if let Some(matched) = self.canonical_locale(&candidate) {
                 return Some(matched);
             }
-            if let Some(targets) = self.language_aliases.get(&two_part.to_ascii_lowercase()) {
+            let lower = candidate.to_ascii_lowercase();
+            if let Some(targets) = self.language_aliases.get(&lower) {
                 for target in targets {
                     if let Some(matched) = self.canonical_locale(target) {
                         return Some(matched);
@@ -499,22 +583,66 @@ impl LocaleNegotiator {
                 }
             }
         }
-
-        // 4. Primary language subtag direct match (`fr-CA` → `fr`, `de-AT` → `de`).
-        if let Some(matched) = self.canonical_locale(primary) {
-            return Some(matched);
-        }
-
-        // 5. Primary language subtag alias (`no-NO` → `no` → `nb`, `nn-NO` → `nb`, `fil-PH` → `tl`).
-        if let Some(targets) = self.language_aliases.get(primary) {
-            for target in targets {
-                if let Some(matched) = self.canonical_locale(target) {
-                    return Some(matched);
-                }
-            }
-        }
-
         None
+    }
+
+    /// Returns `true` when `candidate` is explicitly excluded by a `q=0` range in `excluded`
+    /// (used for country fallback where no positive `Accept-Language` range matched).
+    fn is_locale_excluded_for_fallback(&self, candidate: &str, excluded: &[String]) -> bool {
+        excluded.iter().any(|ex| {
+            if ex == "*" {
+                return true;
+            }
+            self.exclusion_covers_locale(ex, candidate)
+        })
+    }
+
+    /// Returns `true` when a positive `Accept-Language` match (`entry_tag` -> `matched`) is
+    /// overridden by an equal-or-more-specific `q=0` exclusion.
+    fn is_matched_locale_excluded(
+        &self,
+        matched: &str,
+        entry_tag: &str,
+        excluded: &[String],
+    ) -> bool {
+        let entry_specificity = entry_tag.split('-').count();
+        let matched_specificity = matched.split('-').count();
+        excluded.iter().any(|ex| {
+            if ex == "*" {
+                return false;
+            }
+            if !self.exclusion_covers_locale(ex, matched) {
+                return false;
+            }
+            let ex_specificity = ex.split('-').count();
+            // If the matched locale is strictly more specific than the exclusion AND the positive
+            // tag was at least as specific as the matched locale (e.g. `de;q=0, de-AT;q=0.9` with
+            // supported `de-AT`), the more specific positive preference wins.
+            !(matched_specificity > ex_specificity && entry_specificity >= matched_specificity)
+        })
+    }
+
+    fn exclusion_covers_locale(&self, exclusion: &str, locale: &str) -> bool {
+        if locale.eq_ignore_ascii_case(exclusion) {
+            return true;
+        }
+        if locale.len() > exclusion.len()
+            && locale.as_bytes().get(exclusion.len()) == Some(&b'-')
+            && locale[..exclusion.len()].eq_ignore_ascii_case(exclusion)
+        {
+            return true;
+        }
+        if let Some(targets) = self.language_aliases.get(&exclusion.to_ascii_lowercase())
+            && targets.iter().any(|target| {
+                locale.eq_ignore_ascii_case(target)
+                    || (locale.len() > target.len()
+                        && locale.as_bytes().get(target.len()) == Some(&b'-')
+                        && locale[..target.len()].eq_ignore_ascii_case(target))
+            })
+        {
+            return true;
+        }
+        false
     }
 
     /// Maps an ISO 3166-1 alpha-2 country code (e.g. from `CF-IPCountry`) to a supported locale,
@@ -533,15 +661,27 @@ impl LocaleNegotiator {
     }
 
     /// Detects the best supported locale from request headers (`Accept-Language` wins; an explicit
-    /// default-locale match stays on default instead of falling back to `CF-IPCountry`).
+    /// default-locale match stays on default instead of falling back to `CF-IPCountry`; languages
+    /// explicitly rejected via `q=0` are not selected by country fallback).
     #[must_use]
     pub fn detect_locale_from_headers(
         &self,
         accept_language: Option<&str>,
         country: Option<&str>,
     ) -> Option<&str> {
-        self.match_accept_language(accept_language)
-            .or_else(|| self.match_country(country))
+        let parsed = accept_language.map(parse_accept_language_detailed);
+        if let Some(ref parsed) = parsed
+            && let Some(matched) = self.match_parsed_accept_language(parsed)
+        {
+            return Some(matched);
+        }
+        let candidate = self.match_country(country)?;
+        if let Some(ref parsed) = parsed
+            && self.is_locale_excluded_for_fallback(candidate, &parsed.excluded)
+        {
+            return None;
+        }
+        Some(candidate)
     }
 
     /// Detects the best supported locale from an incoming [`Request`]'s `Accept-Language` and
@@ -606,6 +746,13 @@ impl LocaleNegotiator {
             if let Some(prefix) = pat.strip_suffix("/*") {
                 let norm_prefix = normalize_pathname(prefix);
                 normalized == norm_prefix || normalized.starts_with(&format!("{norm_prefix}/"))
+            } else if let Some(prefix) = pat.strip_suffix('*') {
+                let norm_prefix = if prefix.starts_with('/') {
+                    prefix.to_owned()
+                } else {
+                    format!("/{prefix}")
+                };
+                normalized.starts_with(&norm_prefix)
             } else {
                 normalized == normalize_pathname(pat)
             }
@@ -647,7 +794,8 @@ impl LocaleNegotiator {
         let first = segments.next().unwrap_or("");
         let rest = segments.next().unwrap_or("");
 
-        if let Some(canonical) = self.canonical_locale(first)
+        if is_valid_locale_segment(first)
+            && let Some(canonical) = self.canonical_locale(first)
             && !canonical.eq_ignore_ascii_case(&self.default_locale)
         {
             let rest_clean = rest.trim_start_matches('/');
@@ -701,8 +849,12 @@ impl LocaleNegotiator {
         let split = self.split_locale_path(trimmed_path);
         let destination = if self.has_localized_equivalent(&split.path) {
             self.localized_path(canonical, &split.path)
+        } else if trimmed_path.is_empty() {
+            "/".to_owned()
+        } else if trimmed_path.starts_with('/') {
+            trimmed_path.to_owned()
         } else {
-            normalize_pathname(trimmed_path)
+            format!("/{trimmed_path}")
         };
         Ok(append_query(destination, query))
     }
@@ -762,12 +914,20 @@ impl LocaleNegotiator {
         }
 
         let target_path = self.localized_path(detected, &split.path);
-        let location = append_query(target_path, request.uri().query());
+        let location = append_raw_uri_query(target_path, request.uri().query());
+        let vary = if self
+            .country_header
+            .eq_ignore_ascii_case(DEFAULT_COUNTRY_HEADER)
+        {
+            Cow::Borrowed(LOCALE_VARY_HEADER)
+        } else {
+            Cow::Owned(format!("Accept-Language, {}, Cookie", self.country_header))
+        };
         RedirectDecision::Redirect {
             locale: detected.to_owned(),
             location,
             status: StatusCode::FOUND,
-            vary: LOCALE_VARY_HEADER,
+            vary,
         }
     }
 
@@ -919,6 +1079,13 @@ fn normalize_pathname(raw: &str) -> String {
         "/".to_owned()
     } else {
         format!("/{stripped}")
+    }
+}
+
+fn append_raw_uri_query(path: String, query: Option<&str>) -> String {
+    match query {
+        Some(q) => format!("{path}?{q}"),
+        None => path,
     }
 }
 

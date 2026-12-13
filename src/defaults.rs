@@ -77,18 +77,74 @@ pub fn native_locale_name(code: &str) -> Option<&'static str> {
     }
 }
 
-/// Returns `true` for right-to-left primary language subtags (`ar`, `he`, `fa`, `ur`, `yi`, `ps`, `dv`).
+/// Returns `true` for right-to-left locales, honoring explicit BCP 47 script subtags (e.g.
+/// `pa-Arab` and `az-Arab` are RTL; `ar-Latn` is LTR) before falling back to primary language
+/// subtags (`ar`, `he`, `fa`, `ur`, `yi`, `ps`, `dv`, `ckb`, `sd`, `ug`, and legacy `iw`/`ji`).
 #[must_use]
 pub fn is_rtl_locale(code: &str) -> bool {
-    let primary = code
-        .trim()
-        .split(['-', '_'])
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let norm = normalize_locale_code(code);
+    if norm.is_empty() {
+        return false;
+    }
+
+    let mut subtags = norm.split('-');
+    let primary = subtags.next().unwrap_or("");
+
+    // Scan subtags before any singleton extension (`-u-`, `-t-`, `-x-`) for an explicit 4-letter
+    // ISO 15924 script subtag. When present, script direction takes precedence over the language.
+    for subtag in subtags {
+        if subtag.len() == 1 {
+            break;
+        }
+        if subtag.len() == 4 && subtag.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return is_rtl_script(subtag);
+        }
+    }
+
     matches!(
-        primary.as_str(),
-        "ar" | "he" | "fa" | "ur" | "yi" | "ps" | "dv"
+        primary,
+        "ar" | "he" | "iw" | "fa" | "ur" | "yi" | "ji" | "ps" | "dv" | "ckb" | "sd" | "ug"
+    )
+}
+
+fn is_rtl_script(script: &str) -> bool {
+    matches!(
+        script,
+        "Adlm"
+            | "Arab"
+            | "Armi"
+            | "Avst"
+            | "Chrs"
+            | "Cprt"
+            | "Egyd"
+            | "Elym"
+            | "Hatr"
+            | "Hebr"
+            | "Hung"
+            | "Khar"
+            | "Lydi"
+            | "Mand"
+            | "Mani"
+            | "Mend"
+            | "Merc"
+            | "Mero"
+            | "Narb"
+            | "Nbat"
+            | "Nkoo"
+            | "Orkh"
+            | "Palm"
+            | "Phli"
+            | "Phlp"
+            | "Phnx"
+            | "Prti"
+            | "Rohg"
+            | "Samr"
+            | "Sarb"
+            | "Sogd"
+            | "Sogo"
+            | "Syrc"
+            | "Thaa"
+            | "Yezi"
     )
 }
 

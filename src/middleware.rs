@@ -45,14 +45,7 @@ pub async fn locale_redirect(
     request: Request,
     next: Next,
 ) -> Response {
-    if let Some(mut redirect) = negotiator.redirect_decision(&request).into_response() {
-        let country_hdr = negotiator.country_header();
-        if !country_hdr.eq_ignore_ascii_case(DEFAULT_COUNTRY_HEADER) {
-            redirect = redirect.with_header(
-                "vary",
-                format!("Accept-Language, {country_hdr}, Cookie"),
-            );
-        }
+    if let Some(redirect) = negotiator.redirect_decision(&request).into_response() {
         return redirect;
     }
 

@@ -67,17 +67,35 @@ impl MessageCatalog {
             source,
         })?;
 
+        let mut candidates = Vec::new();
         for entry_res in entries {
             let entry = entry_res.map_err(|source| I18nError::Io {
                 path: canonical_root.clone(),
                 source,
             })?;
             let name = entry.file_name();
-            let name_str = name.to_string_lossy();
+            let name_str = name.to_string_lossy().into_owned();
             if name_str.starts_with('.') {
                 continue;
             }
             let path = entry.path();
+            // Filter by the directory entry's own `.json` extension before canonicalizing so
+            // unrelated broken non-JSON entries (e.g. a dangling README.txt symlink) do not abort
+            // catalog loading.
+            if !path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+            {
+                continue;
+            }
+            candidates.push((name_str, path));
+        }
+
+        candidates.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut seen_locales: BTreeMap<String, String> = BTreeMap::new();
+        for (name_str, path) in candidates {
             let canonical = fs::canonicalize(&path).map_err(|source| I18nError::Io {
                 path: path.clone(),
                 source,
@@ -85,15 +103,27 @@ impl MessageCatalog {
             if !canonical.starts_with(&canonical_root) {
                 return Err(I18nError::PathEscape { path });
             }
-            // Derive extension and locale stem from the directory entry's own filename so
+            // Derive locale stem from the directory entry's own filename so
             // in-root symlinks like `de.json -> en.json` register under `de`, not `en`.
             if canonical.is_file()
-                && path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
                 && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
             {
+                let norm = normalize_locale_code(stem);
+                if norm.is_empty() {
+                    return Err(I18nError::InvalidCatalog {
+                        locale: stem.to_owned(),
+                        message: format!("catalog filename '{name_str}' has an empty locale code"),
+                    });
+                }
+                let locale_key = norm.to_ascii_lowercase();
+                if let Some(prev_file) = seen_locales.insert(locale_key, name_str.clone()) {
+                    return Err(I18nError::InvalidCatalog {
+                        locale: norm,
+                        message: format!(
+                            "duplicate catalog files '{prev_file}' and '{name_str}' normalize to the same locale"
+                        ),
+                    });
+                }
                 let raw = fs::read_to_string(&canonical).map_err(|source| I18nError::Io {
                     path: canonical.clone(),
                     source,
@@ -134,7 +164,14 @@ impl MessageCatalog {
                 message: "message catalog root must be a JSON object".to_owned(),
             });
         };
-        self.locales.insert(norm.to_ascii_lowercase(), map);
+        let canonical = canonicalize_object(&norm, map)?;
+        let locale_key = norm.to_ascii_lowercase();
+        for (existing_locale, existing_map) in &self.locales {
+            if existing_locale != &locale_key {
+                check_schema_compatible(&norm, &canonical, existing_locale, existing_map, "")?;
+            }
+        }
+        self.locales.insert(locale_key, canonical);
         Ok(self)
     }
 
@@ -266,12 +303,147 @@ fn lookup_value_in_map<'a>(map: &'a Map<String, Value>, key: &str) -> Option<&'a
     Some(current)
 }
 
+fn canonicalize_object(
+    locale: &str,
+    map: Map<String, Value>,
+) -> Result<Map<String, Value>, I18nError> {
+    let mut out = Map::new();
+    for (k, v) in map {
+        let segments: Vec<&str> = if k.contains('.') && k.split('.').all(|seg| !seg.is_empty()) {
+            k.split('.').collect()
+        } else {
+            vec![k.as_str()]
+        };
+        match v {
+            Value::Null => {
+                // Treat null as an absent translation so default-locale fallback applies
+                // consistently in both `t()` and `merged_messages()`.
+            }
+            Value::String(s) => {
+                insert_canonical_value(locale, &mut out, &segments, Value::String(s), &k)?;
+            }
+            Value::Object(child) => {
+                let canonical_child = canonicalize_object(locale, child)?;
+                insert_canonical_value(
+                    locale,
+                    &mut out,
+                    &segments,
+                    Value::Object(canonical_child),
+                    &k,
+                )?;
+            }
+            _ => {
+                return Err(I18nError::InvalidCatalog {
+                    locale: locale.to_owned(),
+                    message: format!(
+                        "translation value for '{k}' must be a string, object, or null"
+                    ),
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn insert_canonical_value(
+    locale: &str,
+    target: &mut Map<String, Value>,
+    segments: &[&str],
+    value: Value,
+    full_key: &str,
+) -> Result<(), I18nError> {
+    let Some((&first, rest)) = segments.split_first() else {
+        return Ok(());
+    };
+
+    if rest.is_empty() {
+        match (target.get_mut(first), value) {
+            (None, val) => {
+                target.insert(first.to_owned(), val);
+                Ok(())
+            }
+            (Some(Value::Object(existing_obj)), Value::Object(new_obj)) => {
+                for (child_k, child_v) in new_obj {
+                    let child_path = format!("{full_key}.{child_k}");
+                    insert_canonical_value(
+                        locale,
+                        existing_obj,
+                        &[child_k.as_str()],
+                        child_v,
+                        &child_path,
+                    )?;
+                }
+                Ok(())
+            }
+            (Some(_), _) => Err(I18nError::InvalidCatalog {
+                locale: locale.to_owned(),
+                message: format!("conflicting or duplicate translation key '{full_key}'"),
+            }),
+        }
+    } else {
+        match target.get_mut(first) {
+            Some(Value::Object(child)) => {
+                insert_canonical_value(locale, child, rest, value, full_key)
+            }
+            Some(_) => Err(I18nError::InvalidCatalog {
+                locale: locale.to_owned(),
+                message: format!(
+                    "conflicting key '{full_key}': '{first}' is already a string leaf"
+                ),
+            }),
+            None => {
+                let mut child = Map::new();
+                insert_canonical_value(locale, &mut child, rest, value, full_key)?;
+                target.insert(first.to_owned(), Value::Object(child));
+                Ok(())
+            }
+        }
+    }
+}
+
+fn check_schema_compatible(
+    locale: &str,
+    incoming: &Map<String, Value>,
+    other_locale: &str,
+    existing: &Map<String, Value>,
+    prefix: &str,
+) -> Result<(), I18nError> {
+    for (k, v) in incoming {
+        let Some(other_v) = existing.get(k) else {
+            continue;
+        };
+        let path = if prefix.is_empty() {
+            k.clone()
+        } else {
+            format!("{prefix}.{k}")
+        };
+        match (v, other_v) {
+            (Value::Object(in_obj), Value::Object(ex_obj)) => {
+                check_schema_compatible(locale, in_obj, other_locale, ex_obj, &path)?;
+            }
+            (Value::String(_), Value::String(_)) => {}
+            _ => {
+                return Err(I18nError::InvalidCatalog {
+                    locale: locale.to_owned(),
+                    message: format!(
+                        "key '{path}' conflicts between namespace object and string leaf across locales '{other_locale}' and '{locale}'"
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 fn deep_merge(base: &mut Map<String, Value>, overlay: &Map<String, Value>) {
     for (k, v) in overlay {
         match (base.get_mut(k), v) {
             (Some(Value::Object(base_obj)), Value::Object(overlay_obj)) => {
                 deep_merge(base_obj, overlay_obj);
             }
+            (_, Value::Null) => {}
+            (Some(Value::Object(_)), Value::String(_))
+            | (Some(Value::String(_)), Value::Object(_)) => {}
             _ => {
                 base.insert(k.clone(), v.clone());
             }

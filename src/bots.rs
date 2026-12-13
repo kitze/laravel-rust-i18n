@@ -63,11 +63,55 @@ pub fn is_bot_with_extra(user_agent: Option<&str>, extra_tokens: &[String]) -> b
         return false;
     };
     let lower = ua.to_ascii_lowercase();
-    DEFAULT_BOT_TOKENS.iter().any(|token| lower.contains(token))
-        || extra_tokens
-            .iter()
-            .filter(|token| !token.trim().is_empty())
-            .any(|token| lower.contains(&token.trim().to_ascii_lowercase()))
+    DEFAULT_BOT_TOKENS.iter().any(|&token| {
+        if token == "bot" {
+            contains_bot_marker(ua, &lower)
+        } else {
+            lower.contains(token)
+        }
+    }) || extra_tokens
+        .iter()
+        .filter(|token| !token.trim().is_empty())
+        .any(|token| lower.contains(&token.trim().to_ascii_lowercase()))
+}
+
+/// Token-aware check for the generic `"bot"` marker so real device identifiers such as `CUBOT`
+/// (or ordinary words containing `"bot"`) are not misclassified as crawlers, while standalone
+/// `"bot"`, hyphen/underscore/slash-delimited `"my-bot"`, `"/bot.html"`, and CamelCase
+/// `"CustomBot/1.0"` still match.
+fn contains_bot_marker(original: &str, lower: &str) -> bool {
+    let orig_bytes = original.as_bytes();
+    let lower_bytes = lower.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = lower[start..].find("bot") {
+        let idx = start + rel;
+        let after = idx + 3;
+
+        let boundary_before = if idx == 0 {
+            true
+        } else {
+            let prev = orig_bytes[idx - 1];
+            !prev.is_ascii_alphabetic()
+                || (prev.is_ascii_lowercase() && orig_bytes[idx].is_ascii_uppercase())
+        };
+
+        let boundary_after = if after >= lower_bytes.len() {
+            true
+        } else {
+            let next = lower_bytes[after];
+            !next.is_ascii_alphabetic()
+                || (next == b's'
+                    && lower_bytes
+                        .get(after + 1)
+                        .is_none_or(|b| !b.is_ascii_alphabetic()))
+        };
+
+        if boundary_before && boundary_after {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -98,9 +142,13 @@ mod tests {
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
             "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:132.0) Gecko/20100101 Firefox/132.0",
+            "Mozilla/5.0 (Linux; Android 13; CUBOT P80) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
         ] {
             assert!(!is_bot(Some(ua)), "unexpected bot match for browser: {ua}");
         }
+
+        assert!(is_bot(Some("MyCustomBot/1.0")));
+        assert!(is_bot(Some("my-bot/1.0")));
 
         assert!(!is_bot(None));
         assert!(is_bot_with_extra(
